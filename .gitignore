@@ -1,0 +1,23 @@
+# Local builds, installers and original camera media
+/build/
+/dist/
+/media/
+
+# The application uses only this icon from the original assets directory.
+/assets/*
+!/assets/cat.ico
+
+# The approved animation files are build inputs, despite the directory name.
+/output/*
+!/output/generated-cat-gifs/
+/output/generated-cat-gifs/*
+!/output/generated-cat-gifs/gifs/
+/output/generated-cat-gifs/gifs/*
+!/output/generated-cat-gifs/gifs/[0-9][0-9]*.gif
+
+# Local IDE settings and build caches
+.vs/
+bin/
+obj/
+*.suo
+*.user
