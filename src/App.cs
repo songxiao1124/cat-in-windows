@@ -41,7 +41,7 @@ namespace CatInWindows
             {
                 if (!first)
                 {
-                    signal.Set();
+                    if (Array.IndexOf(args, StartupShortcut.Argument) < 0) signal.Set();
                     return;
                 }
 
@@ -49,6 +49,7 @@ namespace CatInWindows
                 {
                     try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); }
                     catch (EntryPointNotFoundException) { }
+                    Forms.Application.EnableVisualStyles();
                     var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
                     var cat = new PetWindow(demo);
                     using (var exit = new EventWaitHandle(false, EventResetMode.AutoReset, ExitName))
@@ -80,23 +81,27 @@ namespace CatInWindows
 
     internal sealed class Preferences
     {
-        private readonly string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Program.PreferenceFolder, "pet-window.ini");
-        internal int Size = 1;
+        internal const int MinimumScale = 50, StandardScale = 100, MaximumScale = 200;
+        // The three earlier presets used window heights of 160, 214 and 276 DIPs.
+        private static readonly int[] LegacyScales = { 75, StandardScale, 129 };
+        private readonly string path;
+        internal int ScalePercent = StandardScale;
         internal int X, Y;
         internal bool Placed;
 
-        internal Preferences()
+        internal Preferences(string file = null)
         {
+            path = file ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Program.PreferenceFolder, "pet-window.ini");
             try
             {
                 string[] lines = File.ReadAllLines(path);
-                int size, x, y;
-                if (lines.Length == 3 && int.TryParse(lines[0], out size) && size >= 0 && size < 3
-                    && int.TryParse(lines[1], out x) && int.TryParse(lines[2], out y))
-                {
-                    Size = size; X = x; Y = y; Placed = true;
-                }
+                int scale, x, y;
+                if (lines.Length != 3 || !int.TryParse(lines[0], out scale) ||
+                    !int.TryParse(lines[1], out x) || !int.TryParse(lines[2], out y)) return;
+                if (scale >= 0 && scale < LegacyScales.Length) scale = LegacyScales[scale];
+                if (scale >= MinimumScale && scale <= MaximumScale) ScalePercent = scale;
+                X = x; Y = y; Placed = true;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -109,7 +114,7 @@ namespace CatInWindows
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 string tmp = path + ".tmp";
-                File.WriteAllLines(tmp, new[] { Size.ToString(CultureInfo.InvariantCulture), x.ToString(CultureInfo.InvariantCulture), y.ToString(CultureInfo.InvariantCulture) });
+                File.WriteAllLines(tmp, new[] { ScalePercent.ToString(CultureInfo.InvariantCulture), x.ToString(CultureInfo.InvariantCulture), y.ToString(CultureInfo.InvariantCulture) });
                 if (File.Exists(path)) File.Replace(tmp, path, null);
                 else File.Move(tmp, path);
             }
@@ -130,14 +135,16 @@ namespace CatInWindows
         private readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background);
         private readonly DispatcherTimer topmostTimer = new DispatcherTimer(DispatcherPriority.Background);
         private readonly DispatcherTimer dragTimer = new DispatcherTimer(DispatcherPriority.Input);
-        private readonly int[] heights = { 160, 214, 276 };
+        private readonly DispatcherTimer sizeSaveTimer = new DispatcherTimer(DispatcherPriority.Background);
+        private Native.Rect? sizeAnchor;
         private readonly Forms.NotifyIcon tray = new Forms.NotifyIcon();
         private readonly Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
-        private readonly Forms.ToolStripMenuItem[] sizes = new Forms.ToolStripMenuItem[3];
         private readonly Forms.ToolStripMenuItem pauseItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem feedbackItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem moveItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem demoItem = new Forms.ToolStripMenuItem();
+        private readonly Forms.ToolStripMenuItem startupItem = new Forms.ToolStripMenuItem();
+        private readonly StartupShortcut startup;
         private Drawing.Icon icon;
         private IntPtr handle;
         private HwndSource source;
@@ -145,6 +152,8 @@ namespace CatInWindows
         private bool initialDemo;
         private int drawnClip, walkTravel;
         private double drawnAge;
+        private bool gazeRenderSubscribed;
+        private double lastGazeRender;
         private bool preferRight = true, fallbackReady;
         private Native.Rect walkOrigin;
         private Native.Point fallbackCursor;
@@ -156,6 +165,8 @@ namespace CatInWindows
         private int absolutePointerX, absolutePointerY;
         private Native.Point lastPointer;
         private bool pointerKnown;
+        private int gazeDirection;
+        private readonly DragShake dragShake = new DragShake();
         private static readonly TimeSpan FrameInterval = TimeSpan.FromMilliseconds(16);
         private static readonly ScaleTransform Mirror = MakeMirror();
 
@@ -172,8 +183,11 @@ namespace CatInWindows
         private readonly uint headerSize = (uint)Marshal.SizeOf(typeof(Native.RawHeader));
         private double Now { get { return clock.Elapsed.TotalSeconds; } }
 
-        internal PetWindow(bool demo)
+        internal PetWindow(bool demo) : this(demo, StartupShortcut.ForCurrentUser(Program.Title)) { }
+
+        internal PetWindow(bool demo, StartupShortcut startup)
         {
+            this.startup = startup;
             initialDemo = demo;
             duration = view.DurationSeconds;
             view.RenderTransformOrigin = new Point(.5, .5);
@@ -219,11 +233,17 @@ namespace CatInWindows
             tray.Icon = icon ?? Drawing.SystemIcons.Application;
             tray.Text = Program.Title + " · 右键打开菜单";
             var actionMenu = new Forms.ToolStripMenuItem("播放指定动作") { Name = "actions" };
+            var gazeMenu = new Forms.ToolStripMenuItem("八方向目光");
+            var turnMenu = new Forms.ToolStripMenuItem("目光转场");
             for (int id = 1; id < PetMotion.Names.Length; id++)
             {
                 int selected = id;
-                actionMenu.DropDownItems.Add(PetMotion.Names[id], null, delegate { PlayAction(selected); });
+                var group = id < InteractionClips.FirstGaze ? actionMenu :
+                    (id < InteractionClips.FirstTurn ? gazeMenu : turnMenu);
+                group.DropDownItems.Add(PetMotion.Names[id], null, delegate { PlayAction(selected); });
             }
+            actionMenu.DropDownItems.Add(gazeMenu);
+            actionMenu.DropDownItems.Add(turnMenu);
             menu.Items.Add(actionMenu);
             demoItem.Name = "demo";
             demoItem.Text = "体验全部动作";
@@ -236,15 +256,18 @@ namespace CatInWindows
             menu.Items.Add(new Forms.ToolStripSeparator());
 
             var sizeMenu = new Forms.ToolStripMenuItem("显示大小") { Name = "size" };
-            string[] labels = { "小巧", "标准", "放大" };
-            for (int i = 0; i < sizes.Length; i++)
+            var picker = new PetSizeSlider(settings.ScalePercent);
+            sizeMenu.DropDownItems.Add(picker);
+            sizeMenu.DropDownOpened += delegate
             {
-                int index = i;
-                sizes[i] = new Forms.ToolStripMenuItem(labels[i]);
-                sizes[i].Checked = i == settings.Size;
-                sizes[i].Click += delegate { ChangeSize(index); };
-                sizeMenu.DropDownItems.Add(sizes[i]);
-            }
+                CaptureSizeAnchor();
+                picker.Slider.Focus();
+            };
+            picker.Slider.ValueChanged += delegate { ChangeSize(picker.Slider.Value); };
+            picker.Slider.MouseUp += delegate { SaveSize(); };
+            sizeSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
+            sizeSaveTimer.Tick += delegate { if (!picker.Slider.Capture) SaveSize(); };
+            sizeMenu.DropDownClosed += delegate { SaveSize(); sizeAnchor = null; };
             menu.Items.Add(sizeMenu);
             menu.Items.Add("回到屏幕右下角", null, delegate { PlaceDefault(); Remember(); }).Name = "position";
             feedbackItem.Name = "feedback";
@@ -257,20 +280,62 @@ namespace CatInWindows
             moveItem.Text = "完全点击穿透";
             moveItem.Click += delegate { SetClickThrough(!clickThrough); };
             menu.Items.Add(moveItem);
+            startupItem.Name = "startup";
+            startupItem.Text = "开机自启";
+            startupItem.Click += delegate { ToggleStartup(); };
+            menu.Items.Add(startupItem);
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add("退出小猫桌宠", null, delegate { Close(); }).Name = "exit";
 
             PetMenuStyle.Apply(menu);
-            menu.Opening += delegate { ClearFeedback(); };
+            menu.Opening += delegate { ClearFeedback(); RefreshStartupItem(); };
             menu.Closed += delegate { SyncPointer(); };
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { Summon(); };
         }
 
+        private void RefreshStartupItem()
+        {
+            string target;
+            startupItem.Enabled = startup.TryRead(out target);
+            startupItem.Checked = target != null;
+            startupItem.ToolTipText = startupItem.Enabled ? "登录当前 Windows 用户时自动启动小猫" : StartupShortcut.UnavailableMessage;
+        }
+
+        private void ToggleStartup()
+        {
+            try
+            {
+                bool fresh;
+                using (var gate = new Mutex(true, StartupShortcut.InstallationMutex, out fresh))
+                {
+                    if (!fresh) throw new IOException("正在安装或卸载小猫桌宠，请稍后重试。");
+                    try { startup.Set(!startupItem.Checked, typeof(Program).Assembly.Location); }
+                    finally { gate.ReleaseMutex(); }
+                }
+            }
+            catch (Exception ex)
+            {
+                Forms.MessageBox.Show("开机自启设置未能更改。\n" + ex.Message, Program.Title,
+                    Forms.MessageBoxButtons.OK, Forms.MessageBoxIcon.Warning);
+            }
+            finally { RefreshStartupItem(); }
+        }
+
         private void SetDimensions()
         {
-            Height = heights[settings.Size];
-            Width = Height;
+            double side = Math.Round(214.0 * settings.ScalePercent / Preferences.StandardScale);
+            if (sizeAnchor.HasValue && source != null && !source.IsDisposed)
+            {
+                // Resize and reposition together, using the monitor where adjustment began.
+                var anchor = sizeAnchor.Value;
+                var area = Forms.Screen.FromRectangle(new Drawing.Rectangle(anchor.Left, anchor.Top, anchor.Width, anchor.Height)).WorkingArea;
+                var device = source.CompositionTarget.TransformToDevice;
+                int w = (int)Math.Round(side * device.M11), h = (int)Math.Round(side * device.M22);
+                var position = BoundedPosition(anchor.Right - w, anchor.Bottom - h, w, h, area);
+                Native.SetWindowPos(handle, IntPtr.Zero, position.X, position.Y, w, h, 0x14);
+            }
+            Width = Height = side;
         }
 
         private void OnSource(object sender, EventArgs args)
@@ -297,6 +362,7 @@ namespace CatInWindows
             if (!settings.Placed)
                 tray.ShowBalloonTip(3500, "小猫已来到桌面", "点一下小猫陪它玩，按住猫身可以拖动。右键托盘图标可以调大小或体验动作。", Forms.ToolTipIcon.Info);
             topmostTimer.Start();
+            view.PrepareGazeTimelines();
             SyncPointer();
             motion.Reset(Now);
             if (initialDemo) StartDemo();
@@ -365,10 +431,25 @@ namespace CatInWindows
             lastPointer.Y = screenY;
             if (!pointerKnown) { pointerKnown = true; return; }
             double dx = (double)screenX - previous.X, dy = (double)screenY - previous.Y;
-            if ((dx == 0 && dy == 0) || !motion.Idle) return;
+            if ((dx == 0 && dy == 0) || dragging || menu.Visible || motion.GazeLeaving ||
+                (!motion.Idle && !motion.Tracking)) return;
 
             Native.Rect bounds;
             if (handle == IntPtr.Zero || !Native.GetWindowRect(handle, out bounds)) return;
+            double side = Math.Min(bounds.Width, bounds.Height);
+            if (side <= 0) return;
+            // The seated gaze clips share an eye line above the centre of their square canvas.
+            double vx = screenX - (bounds.Left + bounds.Width * .56);
+            double vy = screenY - (bounds.Top + bounds.Height * .24);
+            double distance = Math.Sqrt(vx * vx + vy * vy);
+            bool inEyeArea = distance <= side * .055;
+            bool outOfReach = distance > side * 1.85;
+            if (motion.Tracking)
+            {
+                if (!inEyeArea) gazeDirection = InteractionClips.Direction(vx, vy, gazeDirection);
+                motion.TrackPointer(outOfReach ? -1 : gazeDirection, now);
+                return;
+            }
             double enter = 0, leave = 1;
             if (!ClipAxis(previous.X, dx, bounds.Left, bounds.Right, ref enter, ref leave) ||
                 !ClipAxis(previous.Y, dy, bounds.Top, bounds.Bottom, ref enter, ref leave) ||
@@ -384,7 +465,10 @@ namespace CatInWindows
             for (int step = 0; step <= steps; step++)
             {
                 if (!view.ContainsOpaquePoint(start + span * ((double)step / steps))) continue;
-                motion.PointerEntered(now);
+                gazeDirection = inEyeArea ? InteractionClips.Direction(dx, dy, -1) :
+                    InteractionClips.Direction(vx, vy, -1);
+                motion.PointerEntered(now, gazeDirection);
+                if (outOfReach) motion.TrackPointer(-1, now);
                 if (feedbackItem.Checked) feedback.MouseActivity(now, false);
                 return;
             }
@@ -398,6 +482,8 @@ namespace CatInWindows
             var device = source.CompositionTarget.TransformToDevice;
             dragThresholdX = Math.Max(1, (int)Math.Ceiling(SystemParameters.MinimumHorizontalDragDistance * device.M11));
             dragThresholdY = Math.Max(1, (int)Math.Ceiling(SystemParameters.MinimumVerticalDragDistance * device.M22));
+            dragShake.Reset(dragPointer.X, dragPointer.Y, Math.Max(1, (int)Math.Ceiling(18 * device.M11)),
+                Math.Max(1, (int)Math.Ceiling(18 * device.M22)), Now);
             lastDragPointer = dragPointer;
             dragMoved = false;
             CaptureMouse();
@@ -429,7 +515,14 @@ namespace CatInWindows
             lastDragPointer = pointer;
             int dx = pointer.X - dragPointer.X, dy = pointer.Y - dragPointer.Y;
             if (!dragMoved && Math.Abs(dx) < dragThresholdX && Math.Abs(dy) < dragThresholdY) return;
-            dragMoved = true;
+            double now = Now;
+            bool active = !paused && !sessionLocked && !suspended;
+            if (!dragMoved)
+            {
+                dragMoved = true;
+                if (active) motion.BeginDrag(now);
+            }
+            if (active && dragShake.Sample(pointer.X, pointer.Y, now)) motion.Shake(now);
             PlaceBounded(dragWindow.Left + dx, dragWindow.Top + dy);
         }
 
@@ -445,6 +538,7 @@ namespace CatInWindows
         {
             if (!dragging) return;
             dragging = false;
+            motion.EndDrag();
             dragTimer.Stop();
             if (IsMouseCaptured) ReleaseMouseCapture();
             SyncPointer();
@@ -452,22 +546,28 @@ namespace CatInWindows
             else if (released && !paused && !sessionLocked && !suspended && IsPointerOnCat()) PetBodyClick();
         }
 
-        private void ChangeSize(int index)
+        private void CaptureSizeAnchor()
         {
-            if (index == settings.Size) return;
+            Native.Rect bounds;
+            if (Native.GetWindowRect(handle, out bounds)) sizeAnchor = bounds;
             walkTravel = 0;
-            Native.Rect before;
-            if (!Native.GetWindowRect(handle, out before)) return;
-            settings.Size = index;
-            for (int i = 0; i < sizes.Length; i++) sizes[i].Checked = i == index;
+        }
+
+        private void ChangeSize(int percent)
+        {
+            if (settings.ScalePercent == percent) return;
+            if (!sizeAnchor.HasValue) CaptureSizeAnchor();
+            settings.ScalePercent = percent;
             SetDimensions();
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
-            {
-                Native.Rect after;
-                if (!Native.GetWindowRect(handle, out after)) return;
-                PlaceBounded(before.Right - after.Width, before.Bottom - after.Height);
-                Remember();
-            }));
+            sizeSaveTimer.Stop();
+            sizeSaveTimer.Start();
+        }
+
+        private void SaveSize()
+        {
+            if (!sizeSaveTimer.IsEnabled) return;
+            sizeSaveTimer.Stop();
+            Remember();
         }
 
         private void PlaceDefault()
@@ -485,9 +585,14 @@ namespace CatInWindows
             if (!Native.GetWindowRect(handle, out r)) return;
             int w = Math.Max(1, r.Width), h = Math.Max(1, r.Height);
             var area = Forms.Screen.FromRectangle(new Drawing.Rectangle(x, y, w, h)).WorkingArea;
-            x = Math.Max(area.Left, Math.Min(x, area.Right - w));
-            y = Math.Max(area.Top, Math.Min(y, area.Bottom - h));
-            Native.SetWindowPos(handle, IntPtr.Zero, x, y, 0, 0, 0x15);
+            var position = BoundedPosition(x, y, w, h, area);
+            Native.SetWindowPos(handle, IntPtr.Zero, position.X, position.Y, 0, 0, 0x15);
+        }
+
+        private static Drawing.Point BoundedPosition(int x, int y, int width, int height, Drawing.Rectangle area)
+        {
+            return new Drawing.Point(Math.Max(area.Left, Math.Min(x, area.Right - width)),
+                Math.Max(area.Top, Math.Min(y, area.Bottom - height)));
         }
 
         private void Rebound()
@@ -583,7 +688,11 @@ namespace CatInWindows
                 drawnClip = 0;
                 timer.Start();
             }
-            else timer.Stop();
+            else
+            {
+                SetGazeRenderClock(false);
+                timer.Stop();
+            }
         }
 
         private void RegisterInput(bool enabled)
@@ -748,33 +857,48 @@ namespace CatInWindows
         {
             bool mirror = false;
             walkTravel = 0;
-            Native.Point cursor;
             Native.Rect bounds;
-            if (Native.GetWindowRect(handle, out bounds))
+            if (id == 14 && !dragging && !sizeAnchor.HasValue && Native.GetWindowRect(handle, out bounds))
             {
-                if (id == 10 && Native.GetCursorPos(out cursor))
-                    mirror = cursor.X < bounds.Left + bounds.Width / 2;
-                if (id == 14 && !dragging)
-                {
-                    walkOrigin = bounds;
-                    var area = Forms.Screen.FromHandle(handle).WorkingArea;
-                    int distance = Math.Max(1, (int)Math.Round(bounds.Width * .36));
-                    int right = Math.Max(0, area.Right - bounds.Right);
-                    int left = Math.Max(0, bounds.Left - area.Left);
-                    bool toRight = right >= distance && left >= distance ? preferRight : right >= left;
-                    mirror = !toRight;
-                    walkTravel = toRight ? Math.Min(right, distance) : -Math.Min(left, distance);
-                    preferRight = !toRight;
-                }
+                walkOrigin = bounds;
+                var area = Forms.Screen.FromHandle(handle).WorkingArea;
+                int distance = Math.Max(1, (int)Math.Round(bounds.Width * .36));
+                int right = Math.Max(0, area.Right - bounds.Right);
+                int left = Math.Max(0, bounds.Left - area.Left);
+                bool toRight = right >= distance && left >= distance ? preferRight : right >= left;
+                mirror = !toRight;
+                walkTravel = toRight ? Math.Min(right, distance) : -Math.Min(left, distance);
+                preferRight = !toRight;
             }
             view.RenderTransform = mirror ? (Transform)Mirror : Transform.Identity;
+        }
+
+        private void SetGazeRenderClock(bool enable)
+        {
+            if (enable == gazeRenderSubscribed) return;
+            gazeRenderSubscribed = enable;
+            if (enable) CompositionTarget.Rendering += OnGazeRender;
+            else CompositionTarget.Rendering -= OnGazeRender;
+        }
+
+        private void OnGazeRender(object sender, EventArgs e)
+        {
+            lastGazeRender = Now;
+            Tick(this, e);
         }
 
         private void Tick(object sender, EventArgs e)
         {
             double now = Now;
-            if (dragging) return;
-            if (!inputRegistered) PollActivity(now);
+            if (dragging && !motion.Dizzy)
+            {
+                SetGazeRenderClock(false);
+                return;
+            }
+            // Prefer the compositor's refresh while following. The timer keeps
+            // animation advancing if the compositor stops sending frames (e.g. RDP).
+            if (sender == timer && gazeRenderSubscribed && now - lastGazeRender < .050) return;
+            if (!inputRegistered && !dragging) PollActivity(now);
             if (inputRegistered && feedbackItem.Checked && now >= nextHeldCheck)
             {
                 nextHeldCheck = now + 1.5;
@@ -787,7 +911,9 @@ namespace CatInWindows
                 BeginClip(motion.Clip);
             drawnClip = motion.Clip;
             drawnAge = age;
-            view.ShowFrame(drawnClip, age);
+            SetGazeRenderClock(motion.Tracking);
+            if (motion.Tracking) view.ShowGazeFrame(drawnClip, age, now);
+            else view.ShowFrame(drawnClip, age);
             overlay.Refresh(now, feedbackItem.Checked && !menu.Visible && !motion.Idle ? drawnClip : 0, view.RenderTransform == Mirror);
             if (drawnClip == 14 && walkTravel != 0)
             {
@@ -799,10 +925,12 @@ namespace CatInWindows
         private void OnClosed(object sender, EventArgs e)
         {
             closed = true;
+            SetGazeRenderClock(false);
             ClearFeedback();
             timer.Stop();
             topmostTimer.Stop();
             dragTimer.Stop();
+            sizeSaveTimer.Stop();
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPower;
             SystemEvents.DisplaySettingsChanged -= OnDisplays;

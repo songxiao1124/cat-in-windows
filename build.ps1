@@ -28,7 +28,7 @@ if ($PreviewOnly) { $hostArgs += '/define:CATDESK_PREVIEW' }
 Compile ($hostArgs + $references + $hostFiles + @(Join-Path $project 'installer\PetInfo.cs'))
 $gifDir = Join-Path $project 'output\generated-cat-gifs\gifs'
 $clips = @(Get-ChildItem -LiteralPath $gifDir -Filter '*.gif' -File | Sort-Object Name)
-if ($clips.Count -ne 16) { throw "Expected 16 approved GIFs in $gifDir." }
+if ($clips.Count -ne 17) { throw "Expected 17 numbered GIFs in $gifDir." }
 for ($i = 0; $i -lt $clips.Count; $i++) {
     $prefix = '{0:D2}' -f ($i+1)
     if (-not $clips[$i].Name.StartsWith($prefix, [StringComparison]::Ordinal) -or $clips[$i].Length -eq 0) {
@@ -37,6 +37,19 @@ for ($i = 0; $i -lt $clips.Count; $i++) {
 }
 $assets = [ordered]@{'assets/cat.ico'=$icon}
 foreach ($clip in $clips) { $assets['assets/gifs/'+$clip.Name] = $clip.FullName }
+$directions = @('01-N','02-NE','03-E','04-SE','05-S','06-SW','07-W','08-NW')
+for ($i = 0; $i -lt $directions.Count; $i++) {
+    $from = $directions[$i]
+    $next = $directions[($i + 1) % 8]
+    $previous = $directions[($i + 7) % 8]
+    foreach ($relative in @("gaze/gaze-$from.gif", "transitions/turn-$from-to-$next.gif", "transitions/turn-$from-to-$previous.gif")) {
+        $path = Join-Path $gifDir $relative
+        if (-not [IO.File]::Exists($path) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "Missing or empty GIF: $path"
+        }
+        $assets["assets/gifs/$relative"] = $path
+    }
+}
 if ($PreviewOnly) {
     $preview = Join-Path $project 'output\CatDesk-Preview'
     New-Item -ItemType Directory -Force -Path (Join-Path $preview 'assets\gifs') | Out-Null
@@ -45,6 +58,7 @@ if ($PreviewOnly) {
     $files[$appName] = $app
     foreach ($pair in $files.GetEnumerator()) {
         $target = Join-Path $preview $pair.Key
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         $exists = [IO.File]::Exists($target)
         if ($exists -and (Get-FileHash -LiteralPath $target).Hash -eq (Get-FileHash -LiteralPath $pair.Value).Hash) { continue }
         $staged = Join-Path $work ([IO.Path]::GetRandomFileName())
@@ -58,10 +72,10 @@ if ($PreviewOnly) {
 
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $packageRefs = @('System.IO.Compression.dll','System.Windows.Forms.dll','System.Drawing.dll') | ForEach-Object { '/r:' + (Join-Path $framework $_) }
-$packageSource = Join-Path $project 'installer\Package.cs'
+$packageSources = @((Join-Path $project 'installer\Package.cs'), (Join-Path $project 'src\StartupShortcut.cs'), (Join-Path $project 'src\InteractionClips.cs'))
 $setupSource = Join-Path $project 'installer\Setup.cs'
 $uninstaller = Join-Path $work 'Uninstall.exe'
-Compile (@('/target:winexe','/define:MAINTENANCE',"/out:$uninstaller") + $packageRefs + @($packageSource,$setupSource))
+Compile (@('/target:winexe','/define:MAINTENANCE',"/out:$uninstaller") + $packageRefs + $packageSources + @($setupSource))
 Add-Type -AssemblyName System.IO.Compression
 $archive = Join-Path $work 'payload.zip'
 $file = [IO.File]::Open($archive, [IO.FileMode]::CreateNew)
@@ -82,9 +96,9 @@ try {
     } finally { $zip.Dispose() }
 } finally { $file.Dispose() }
 $setup = Join-Path $work 'CatDesk-Setup.exe'
-Compile (@('/target:winexe',"/out:$setup","/resource:$archive,payload.zip") + $packageRefs + @($packageSource,$setupSource))
+Compile (@('/target:winexe',"/out:$setup","/resource:$archive,payload.zip") + $packageRefs + $packageSources + @($setupSource))
 $smoke = Join-Path $work 'Smoke.exe'
-Compile (@('/target:exe',"/out:$smoke") + $packageRefs + @($packageSource,(Join-Path $project 'installer\Smoke.cs')))
+Compile (@('/target:exe',"/out:$smoke") + $packageRefs + $packageSources + @(Join-Path $project 'installer\Smoke.cs'))
 & $smoke $work $setup $gifDir
 if ($LASTEXITCODE -ne 0) { throw "Installation verification failed ($LASTEXITCODE)." }
 $bundle = Join-Path $work 'CatDesk-Windows.zip'

@@ -72,7 +72,7 @@ namespace CatInWindows
             if (next == InputDeviceKind.None)
             {
                 if (clipId == 9) next = InputDeviceKind.Keyboard;
-                else if (clipId == 10 || clipId == 11) next = InputDeviceKind.Mouse;
+                else if (clipId == 10 || clipId == 11 || InteractionClips.IsGaze(clipId)) next = InputDeviceKind.Mouse;
             }
             int state = feedback.VisualRevision(now);
             bool swap = next == InputDeviceKind.Mouse && mirrored;

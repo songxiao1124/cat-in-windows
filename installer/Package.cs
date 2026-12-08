@@ -4,11 +4,11 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32;
+using CatInWindows;
 
 namespace CatDeskPackaging
 {
@@ -16,17 +16,87 @@ namespace CatDeskPackaging
     {
         internal const string Product = "小猫桌宠";
         internal const string RegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\CatDesk";
-        internal readonly string Root, Menu, UninstallKey, ExitEvent;
+        internal readonly string DefaultRoot, Menu, DesktopLink, RecordFile, UninstallKey, ExitEvent;
+        internal readonly StartupShortcut Startup;
+        internal string Root, PendingRoot;
+        internal bool DesktopShortcut;
 
         internal Location(string sandbox)
         {
             string local = sandbox ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string programs = sandbox != null ? Path.Combine(sandbox, "menu") : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            Root = Path.GetFullPath(Path.Combine(local, "Programs", "CatDesk"));
+            string desktop = sandbox != null ? Path.Combine(sandbox, "desktop") : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            DefaultRoot = Path.GetFullPath(Path.Combine(local, "Programs", "CatDesk"));
             Menu = Path.GetFullPath(Path.Combine(programs, Product));
+            DesktopLink = String.IsNullOrEmpty(desktop) ? null : Path.Combine(desktop, Product + ".lnk");
+            Startup = sandbox == null ? StartupShortcut.ForCurrentUser(Product) :
+                new StartupShortcut(Path.Combine(sandbox, "startup"), Product);
+            RecordFile = Path.Combine(local, "CatInWindows", "installation.txt");
             string testId = sandbox == null ? null : Guid.NewGuid().ToString("N");
             UninstallKey = sandbox == null ? RegistryKey : @"Software\CatDesk-Test-" + testId;
             ExitEvent = sandbox == null ? @"Local\CatDesk.Exit" : @"Local\CatDesk.Test.Exit." + testId;
+            Reload();
+        }
+
+        internal static bool Same(string a, string b) { return String.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+
+        internal static string InstallPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) throw new IOException("请选择或输入安装位置。");
+            path = Environment.ExpandEnvironmentVariables(path.Trim()).Replace('/', '\\');
+            string drive = Path.GetPathRoot(path);
+            if (String.IsNullOrEmpty(drive) || drive == "\\" || drive.EndsWith(":") ||
+                path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+                throw new IOException(@"请输入完整的安装文件夹路径，例如 D:\应用\CatDesk。");
+            string full = Path.GetFullPath(path).TrimEnd('\\');
+            if (Same(full, drive.TrimEnd('\\'))) throw new IOException("请选择磁盘中的文件夹作为安装位置。");
+            return full;
+        }
+
+        internal void Reload()
+        {
+            Root = DefaultRoot;
+            DesktopShortcut = DesktopLink != null;
+            PendingRoot = null;
+            if (!File.Exists(RecordFile))
+            {
+                Root = Package.RootFromStartMenu(Menu) ?? DefaultRoot;
+                return;
+            }
+            string[] lines = File.ReadAllLines(RecordFile);
+            if ((lines.Length != 2 && lines.Length != 3) || (lines[1] != "0" && lines[1] != "1"))
+                throw new IOException("无法读取小猫桌宠的安装位置记录。");
+            Root = InstallPath(lines[0]);
+            DesktopShortcut = lines[1] == "1";
+            if (lines.Length == 3) PendingRoot = InstallPath(lines[2]);
+            if (PendingRoot != null && Overlap(Root, PendingRoot)) throw new IOException("新旧安装目录记录重叠。");
+        }
+
+        internal static bool Overlap(string a, string b)
+        {
+            return Same(a, b) || a.StartsWith(b + "\\", StringComparison.OrdinalIgnoreCase) ||
+                b.StartsWith(a + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal void Remember(string root, bool desktop, string pending)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(RecordFile));
+            WriteAtomic(RecordFile, root + "\n" + (desktop ? "1" : "0") + (pending == null ? "" : "\n" + pending));
+            Root = root;
+            DesktopShortcut = desktop;
+            PendingRoot = pending;
+        }
+
+        internal static void WriteAtomic(string path, string text)
+        {
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".new";
+            try
+            {
+                File.WriteAllText(temporary, text, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
     }
 
@@ -35,6 +105,7 @@ namespace CatDeskPackaging
         private const string OwnerFile = ".catdesk-owner";
         private const string Inventory = ".catdesk-files";
         private const string Owner = "CatDesk.PerUser.Package.1";
+        private const string KeepExistingFolder = Owner + ".KeepFolder";
         private readonly Location where;
         internal bool RegistrationRestricted { get; private set; }
         internal Package(Location location) { where = location; }
@@ -46,23 +117,30 @@ namespace CatDeskPackaging
             string mark = Path.Combine(folder, OwnerFile);
             if (!File.Exists(mark)) return false;
             NoLink(mark);
-            return File.ReadAllText(mark) == Owner;
+            string value = File.ReadAllText(mark);
+            return value == Owner || value == KeepExistingFolder;
         }
 
-        private static void Claim(string folder)
+        private static void Claim(string folder, bool keepFolder = false)
         {
             Directory.CreateDirectory(folder);
             NoLink(folder);
             if (Owned(folder)) return;
             if (Directory.GetFileSystemEntries(folder).Length != 0)
                 throw new IOException("目标文件夹已有其他内容，无法安全写入。");
-            File.WriteAllText(Path.Combine(folder, OwnerFile), Owner, Encoding.ASCII);
+            File.WriteAllText(Path.Combine(folder, OwnerFile), keepFolder ? KeepExistingFolder : Owner, Encoding.ASCII);
         }
 
         private static void NoLink(string path)
         {
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("安装路径包含不受支持的链接。");
+        }
+
+        private static void CheckAncestors(string root)
+        {
+            for (var dir = new DirectoryInfo(root); dir != null; dir = dir.Parent)
+                if (dir.Exists) NoLink(dir.FullName);
         }
 
         private static string Inside(string folder, string relative)
@@ -91,9 +169,9 @@ namespace CatDeskPackaging
             return true;
         }
 
-        private string Active()
+        private static string Active(string root)
         {
-            string path = Path.Combine(where.Root, "active.txt");
+            string path = Inside(root, "active.txt");
             if (!File.Exists(path)) return null;
             NoLink(path);
             string name = File.ReadAllText(path);
@@ -101,18 +179,45 @@ namespace CatDeskPackaging
             return name;
         }
 
-        private string Release(string name) { return Inside(where.Root, name); }
-
         internal string Install(Stream payload)
         {
-            Claim(where.Root);
-            string previous = Active();
+            return Install(payload, where.Root, where.DesktopShortcut);
+        }
+
+        internal string Install(Stream payload, string selectedRoot, bool desktop)
+        {
+            return Install(payload, selectedRoot, desktop, null);
+        }
+
+        internal string Install(Stream payload, string selectedRoot, bool desktop, bool? autoStart)
+        {
+            where.Reload();
+            FinishMove();
+            string root = Location.InstallPath(selectedRoot);
+            CheckAncestors(root);
+            if (Location.Same(root, Path.GetDirectoryName(where.RecordFile)) || Location.Same(root, where.Menu) ||
+                (where.DesktopLink != null && Location.Same(root, Path.GetDirectoryName(where.DesktopLink))) ||
+                (where.Startup.FileName != null && Location.Same(root, Path.GetDirectoryName(where.Startup.FileName))))
+                throw new IOException(@"请选择独立的程序文件夹，例如 D:\应用\CatDesk。");
+            string oldRoot = where.Root;
+            CheckAncestors(oldRoot);
+            string previous = Owned(oldRoot) ? Active(oldRoot) : null;
+            bool moving = previous != null && !Location.Same(oldRoot, root);
+            if (moving && Location.Overlap(oldRoot, root)) throw new IOException("新旧安装文件夹不能互相包含。");
+            bool owned = Owned(root);
+            string priorAtTarget = owned ? Active(root) : null;
+            if (priorAtTarget != null && !Location.Same(root, oldRoot))
+                throw new IOException("所选文件夹已有另一份小猫桌宠，请选择新文件夹。");
+            bool hadDesktop = DesktopBelongsTo(oldRoot);
+            CheckDesktop(desktop, oldRoot, root);
             string hash;
             using (SHA256 sha = SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(payload)).Replace("-", "").ToLowerInvariant();
             payload.Position = 0;
             string release = "v-" + hash.Substring(0, 16);
-            string stage = Inside(where.Root, "stage-" + Guid.NewGuid().ToString("N"));
-            string version = Release(release);
+            bool rootExisted = Directory.Exists(root);
+            string stage = Inside(root, "stage-" + Guid.NewGuid().ToString("N"));
+            string version = Inside(root, release);
+            Claim(root, rootExisted);
             string backup = null;
             bool installed = false;
             try
@@ -120,31 +225,50 @@ namespace CatDeskPackaging
                 Claim(stage);
                 Expand(payload, stage);
                 CheckPayload(stage);
-                StopInstalled();
+                if (moving) StopInstalled(oldRoot);
+                StopInstalled(root);
                 if (Directory.Exists(version))
                 {
                     if (!Owned(version)) throw new IOException("版本目录包含其他文件。");
-                    backup = Inside(where.Root, "stage-" + Guid.NewGuid().ToString("N"));
+                    // The release name is the hash of this exact payload. Its fresh inventory
+                    // can restore a missing one without adding any user-created files.
+                    string inventory = Inside(version, Inventory);
+                    if (!File.Exists(inventory)) File.Copy(Inside(stage, Inventory), inventory);
+                    backup = Inside(root, "stage-" + Guid.NewGuid().ToString("N"));
                     Directory.Move(version, backup);
                 }
                 Directory.Move(stage, version);
+                string previousStartupTarget = null;
+                bool startupChanged = false;
                 try
                 {
-                    CreateShell(release);
-                    WriteActive(release);
+                    CreateShell(root, release, desktop, oldRoot);
+                    Location.WriteAtomic(Inside(root, "active.txt"), release);
+                    startupChanged = where.Startup.Apply(autoStart, Path.Combine(version, "CatDesk.exe"), out previousStartupTarget);
+                    where.Remember(root, desktop, moving ? oldRoot : null);
                     installed = true;
                 }
                 finally
                 {
                     if (!installed)
                     {
-                        RemoveRelease(version);
-                        if (backup != null && Directory.Exists(backup)) { Directory.Move(backup, version); backup = null; }
-                        if (previous != null) CreateShell(previous);
-                        else RemoveShell();
+                        try
+                        {
+                            RemoveRelease(version);
+                            if (backup != null && Directory.Exists(backup)) { Directory.Move(backup, version); backup = null; }
+                            if (priorAtTarget != null) Location.WriteAtomic(Inside(root, "active.txt"), priorAtTarget);
+                            else File.Delete(Inside(root, "active.txt"));
+                            if (previous != null) CreateShell(oldRoot, previous, hadDesktop, root);
+                            else RemoveShell(root);
+                        }
+                        finally
+                        {
+                            if (startupChanged) where.Startup.Set(previousStartupTarget != null, previousStartupTarget);
+                        }
                     }
                 }
-                CleanupOthers(release);
+                CleanupOthers(root, release);
+                FinishMove();
                 return Path.Combine(version, "CatDesk.exe");
             }
             finally
@@ -155,6 +279,7 @@ namespace CatDeskPackaging
                     if (!Directory.Exists(version)) Directory.Move(backup, version);
                     else if (installed) TryRemoveRelease(backup);
                 }
+                if (!installed && !owned) RemoveEmptyRoot(root, rootExisted);
             }
         }
 
@@ -166,12 +291,19 @@ namespace CatDeskPackaging
             string folder = Path.Combine(stage, "assets", "gifs");
             string[] clips = Directory.Exists(folder) ? Directory.GetFiles(folder, "*.gif") : new string[0];
             Array.Sort(clips, StringComparer.Ordinal);
-            if (clips.Length != 16) throw new InvalidDataException("安装包缺少桌宠动作。");
+            if (clips.Length != CatInWindows.InteractionClips.Dizzy) throw new InvalidDataException("安装包缺少桌宠动作。");
             for (int i = 0; i < clips.Length; i++)
             {
                 string prefix = (i + 1).ToString("00", System.Globalization.CultureInfo.InvariantCulture);
                 if (!Path.GetFileName(clips[i]).StartsWith(prefix, StringComparison.Ordinal) || new FileInfo(clips[i]).Length == 0)
                     throw new InvalidDataException("安装包中的桌宠动作编号不完整。");
+            }
+            for (int id = CatInWindows.InteractionClips.Dizzy + 1; id <= CatInWindows.InteractionClips.LastClip; id++)
+            {
+                string relative = CatInWindows.InteractionClips.AssetPath(id);
+                var clip = new FileInfo(Path.Combine(folder, relative));
+                if (!clip.Exists || clip.Length == 0)
+                    throw new InvalidDataException("安装包缺少目光动画 " + relative);
             }
         }
 
@@ -198,33 +330,58 @@ namespace CatDeskPackaging
             }
         }
 
-        private void WriteActive(string name)
+        private static string PetShortcutRoot(string file)
         {
-            string current = Inside(where.Root, "active.txt");
-            string next = Inside(where.Root, "active-" + Guid.NewGuid().ToString("N") + ".new");
+            if (!File.Exists(file)) return null;
+            string target = null;
             try
             {
-                File.WriteAllText(next, name, new UTF8Encoding(false));
-                if (File.Exists(current)) File.Replace(next, current, null);
-                else File.Move(next, current);
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return null;
+                target = WindowsShortcut.Read(file).Target;
             }
-            finally { if (File.Exists(next)) File.Delete(next); }
+            catch (IOException) { return null; }
+            if (String.IsNullOrEmpty(target) || !Location.Same(Path.GetFileName(target), "CatDesk.exe")) return null;
+            string folder = Path.GetDirectoryName(target);
+            return !String.IsNullOrEmpty(folder) && IsRelease(Path.GetFileName(folder)) ? Path.GetDirectoryName(folder) : null;
         }
 
-        private void CreateShell(string name)
+        internal static string RootFromStartMenu(string menu)
         {
-            string folder = Release(name);
+            string root = PetShortcutRoot(Path.Combine(menu, Location.Product + ".lnk"));
+            return root != null && Owned(root) && Active(root) != null ? root : null;
+        }
+
+        private bool DesktopBelongsTo(string root) { return Location.Same(PetShortcutRoot(where.DesktopLink), root); }
+
+        private void CheckDesktop(bool requested, string root, string previousRoot)
+        {
+            if (!requested) return;
+            if (where.DesktopLink == null) throw new IOException("无法找到当前用户的桌面，可以取消创建桌面快捷方式。");
+            if (File.Exists(where.DesktopLink) && !DesktopBelongsTo(root) && !DesktopBelongsTo(previousRoot))
+                throw new IOException("桌面已有其他同名快捷方式。请先将它重命名，或取消勾选「创建桌面快捷方式」。");
+        }
+
+        private void CreateShell(string root, string name, bool desktop, string previousRoot)
+        {
+            string folder = Inside(root, name);
             string exe = Inside(folder, "CatDesk.exe");
             string remove = Inside(folder, "Uninstall.exe");
             Directory.CreateDirectory(where.Menu);
             NoLink(where.Menu);
-            Shortcut(Path.Combine(where.Menu, Location.Product + ".lnk"), exe, "");
-            Shortcut(Path.Combine(where.Menu, "卸载" + Location.Product + ".lnk"), remove, "--uninstall");
+            WindowsShortcut.Write(Path.Combine(where.Menu, Location.Product + ".lnk"), exe, "", Location.Product);
+            WindowsShortcut.Write(Path.Combine(where.Menu, "卸载" + Location.Product + ".lnk"), remove, "--uninstall", Location.Product);
+            if (desktop)
+            {
+                CheckDesktop(true, root, previousRoot);
+                Directory.CreateDirectory(Path.GetDirectoryName(where.DesktopLink));
+                WindowsShortcut.Write(where.DesktopLink, exe, "", Location.Product);
+            }
+            else if (DesktopBelongsTo(root) || DesktopBelongsTo(previousRoot)) File.Delete(where.DesktopLink);
             RegistrationRestricted = !TryRegistration(delegate
             {
                 using (var key = Registry.CurrentUser.CreateSubKey(where.UninstallKey))
                 {
-                    key.SetValue("InstallLocation", where.Root);
+                    key.SetValue("InstallLocation", root);
                     key.SetValue("UninstallString", "\"" + remove + "\" --uninstall");
                     key.SetValue("DisplayName", Location.Product);
                     key.SetValue("Publisher", "CatDesk");
@@ -234,7 +391,7 @@ namespace CatDeskPackaging
                     key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 }
             });
-            if (RegistrationRestricted) RemoveRegistration();
+            if (RegistrationRestricted) RemoveRegistration(root);
         }
 
         // Only access restrictions specific to the optional Windows Settings listing
@@ -246,46 +403,22 @@ namespace CatDeskPackaging
             catch (System.Security.SecurityException) { return false; }
         }
 
-        private void RemoveRegistration()
+        private void RemoveRegistration(string root)
         {
             TryRegistration(delegate
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(where.UninstallKey, false))
                 {
-                    if (key == null || !String.Equals(key.GetValue("InstallLocation") as string, where.Root,
+                    if (key == null || !String.Equals(key.GetValue("InstallLocation") as string, root,
                         StringComparison.OrdinalIgnoreCase)) return;
                 }
                 Registry.CurrentUser.DeleteSubKey(where.UninstallKey, false);
             });
         }
 
-        private static void Shortcut(string file, string target, string arguments)
+        private void RemoveShell(string root)
         {
-            object shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-            object link = null;
-            try
-            {
-                link = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { file });
-                Set(link, "TargetPath", target);
-                Set(link, "Arguments", arguments);
-                Set(link, "WorkingDirectory", Path.GetDirectoryName(target));
-                Set(link, "Description", Location.Product);
-                link.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
-            }
-            finally
-            {
-                if (link != null) Marshal.FinalReleaseComObject(link);
-                Marshal.FinalReleaseComObject(shell);
-            }
-        }
-
-        private static void Set(object obj, string property, string value)
-        {
-            obj.GetType().InvokeMember(property, BindingFlags.SetProperty, null, obj, new object[] { value });
-        }
-
-        private void RemoveShell()
-        {
+            if (DesktopBelongsTo(root)) File.Delete(where.DesktopLink);
             if (Directory.Exists(where.Menu))
             {
                 NoLink(where.Menu);
@@ -293,26 +426,63 @@ namespace CatDeskPackaging
                 File.Delete(Inside(where.Menu, "卸载" + Location.Product + ".lnk"));
                 EmptyDirectory(where.Menu);
             }
-            RemoveRegistration();
+            RemoveRegistration(root);
         }
 
-        internal void Uninstall()
+        private void FinishMove()
         {
-            if (!Owned(where.Root)) throw new IOException("未找到属于小猫桌宠的安装目录。");
-            StopInstalled();
-            foreach (var path in Directory.GetDirectories(where.Root, "v-*"))
-                if (IsRelease(Path.GetFileName(path)) && Owned(path)) RemoveRelease(path);
-            CleanupOthers(null);
-            RemoveShell();
-            File.Delete(Inside(where.Root, "active.txt"));
-            if (Directory.GetFileSystemEntries(where.Root).Length == 1)
+            string old = where.PendingRoot;
+            if (old == null) return;
+            try
             {
-                File.Delete(Inside(where.Root, OwnerFile));
-                EmptyDirectory(where.Root);
+                if (!Directory.Exists(Path.GetPathRoot(old))) throw new IOException("请连接原安装位置所在的磁盘。");
+                if (Owned(old)) RemoveInstalledFiles(old);
+            }
+            catch (IOException e) { throw new IOException("新安装位置已保存，旧位置尚未清理。请解除文件占用后重试。\n" + e.Message, e); }
+            where.Remember(where.Root, where.DesktopShortcut, null);
+        }
+
+        internal void Uninstall() { Uninstall(where.Root); }
+
+        internal void Uninstall(string originalRoot)
+        {
+            where.Reload();
+            string root = Location.InstallPath(originalRoot);
+            if (!Location.Same(root, where.Root) && (File.Exists(where.RecordFile) || (Owned(where.Root) && Active(where.Root) != null)))
+                throw new IOException("安装位置已经更改，请从开始菜单打开当前版本的卸载程序。");
+            if (!Owned(root)) throw new IOException("未找到属于小猫桌宠的安装目录。");
+            FinishMove();
+            RemoveInstalledFiles(root, true);
+            RemoveShell(root);
+            if (File.Exists(where.RecordFile)) File.Delete(where.RecordFile);
+            EmptyDirectory(Path.GetDirectoryName(where.RecordFile));
+            where.Reload();
+        }
+
+        private void RemoveInstalledFiles(string root, bool uninstalling = false)
+        {
+            CheckAncestors(root);
+            StopInstalled(root);
+            if (uninstalling) where.Startup.Set(false, null);
+            foreach (string path in Directory.GetDirectories(root, "v-*"))
+                if (IsRelease(Path.GetFileName(path)) && Owned(path)) RemoveRelease(path);
+            CleanupOthers(root, null);
+            File.Delete(Inside(root, "active.txt"));
+            RemoveEmptyRoot(root, false);
+        }
+
+        private static void RemoveEmptyRoot(string root, bool keepFolder)
+        {
+            if (Owned(root) && Directory.GetFileSystemEntries(root).Length == 1)
+            {
+                string mark = Inside(root, OwnerFile);
+                keepFolder |= File.ReadAllText(mark) == KeepExistingFolder;
+                File.Delete(mark);
+                if (!keepFolder) EmptyDirectory(root);
             }
         }
 
-        private void StopInstalled()
+        private void StopInstalled(string root)
         {
             var running = new List<Process>();
             try
@@ -323,7 +493,7 @@ namespace CatDeskPackaging
                     try
                     {
                         string dir = Path.GetDirectoryName(p.MainModule.FileName);
-                        matches = String.Equals(Path.GetDirectoryName(dir), where.Root, StringComparison.OrdinalIgnoreCase) &&
+                        matches = String.Equals(Path.GetDirectoryName(dir), root, StringComparison.OrdinalIgnoreCase) &&
                             IsRelease(Path.GetFileName(dir)) && Owned(dir);
                     }
                     catch (System.ComponentModel.Win32Exception) { }
@@ -340,9 +510,9 @@ namespace CatDeskPackaging
             finally { foreach (Process p in running) p.Dispose(); }
         }
 
-        private void CleanupOthers(string keep)
+        private static void CleanupOthers(string root, string keep)
         {
-            foreach (string dir in Directory.GetDirectories(where.Root))
+            foreach (string dir in Directory.GetDirectories(root))
             {
                 string name = Path.GetFileName(dir);
                 if ((IsRelease(name) || name.StartsWith("stage-", StringComparison.Ordinal)) && name != keep)
@@ -361,6 +531,8 @@ namespace CatDeskPackaging
         {
             if (!Owned(dir)) return;
             string manifest = Inside(dir, Inventory);
+            if (IsRelease(Path.GetFileName(dir)) && !File.Exists(manifest))
+                throw new IOException("安装文件清单缺失，请在原位置重新运行安装程序修复后再卸载。");
             if (File.Exists(manifest))
             {
                 var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

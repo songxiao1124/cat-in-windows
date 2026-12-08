@@ -14,6 +14,12 @@
 !/output/generated-cat-gifs/gifs/
 /output/generated-cat-gifs/gifs/*
 !/output/generated-cat-gifs/gifs/[0-9][0-9]*.gif
+!/output/generated-cat-gifs/gifs/gaze/
+/output/generated-cat-gifs/gifs/gaze/*
+!/output/generated-cat-gifs/gifs/gaze/gaze-*.gif
+!/output/generated-cat-gifs/gifs/transitions/
+/output/generated-cat-gifs/gifs/transitions/*
+!/output/generated-cat-gifs/gifs/transitions/turn-*.gif
 
 # Local IDE settings and build caches
 .vs/

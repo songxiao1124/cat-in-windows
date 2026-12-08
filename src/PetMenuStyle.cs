@@ -32,9 +32,10 @@ namespace CatInWindows
             var style = new PetMenuStyle();
             var system = new ToolStripSystemRenderer();
             bool systemPalette = false;
+            var slider = menu.Items.Count == 1 ? menu.Items[0] as PetSizeSlider : null;
             menu.DropShadowEnabled = true;
             menu.ShowImageMargin = false;
-            menu.ShowCheckMargin = true;
+            menu.ShowCheckMargin = slider == null;
             Action update = delegate
             {
                 bool contrast = SystemInformation.HighContrast;
@@ -61,13 +62,17 @@ namespace CatInWindows
                 menu.Font = font;
                 menu.BackColor = contrast ? SystemColors.Menu : Paper;
                 menu.ForeColor = contrast ? SystemColors.MenuText : Ink;
-                bool sizePicker = menu.OwnerItem != null && menu.OwnerItem.Name == "size";
-                int width = style.Px(root ? 190 : sizePicker ? 118 : 165);
+                int width = style.Px(root ? 190 : slider != null ? 228 : 165);
                 int rowHeight = Math.Max(style.Px(root ? 32 : 28), menu.Font.Height + style.Px(8));
                 foreach (ToolStripItem item in menu.Items)
                     if (item is ToolStripMenuItem)
                         width = Math.Max(width, TextRenderer.MeasureText(item.Text, menu.Font).Width + style.Px(root ? 68 : 42));
                 menu.MinimumSize = new Size(width, 0);
+                if (slider != null)
+                {
+                    menu.Padding = new Padding(style.Px(1));
+                    slider.ApplyStyle(width, style.Px(12), style.Px(28), font, menu.BackColor, menu.ForeColor);
+                }
                 // A ToolStripDropDownMenu's auto-sized rows can be narrower than
                 // its MinimumSize. Give the whole painted row one click target.
                 foreach (ToolStripItem item in menu.Items)
@@ -211,6 +216,10 @@ namespace CatInWindows
                     break;
                 case "clickThrough":
                     g.DrawPolygon(p, new[] { new Point(3, 1), new Point(13, 9), new Point(8, 9), new Point(6, 14) });
+                    break;
+                case "startup":
+                    g.DrawArc(p, 2.5f, 3, 11, 11, -55, 290);
+                    g.DrawLine(p, 8, 1.5f, 8, 8);
                     break;
                 case "exit":
                     g.DrawArc(p, 2.2f, 2.4f, 11.6f, 11.6f, -54, 288);
